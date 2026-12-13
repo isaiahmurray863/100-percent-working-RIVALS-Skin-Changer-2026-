@@ -1,32 +1,77 @@
 local SN = loadstring(game:HttpGet("https://scriptnow.net/ui/v1.luau"))()
 
--- Rivals skin changer v2 (visual + sound, your screen only).
--- Pick a weapon and a skin; the weapon model is swapped locally and the skin's own
--- sounds replace the default ones. Nothing is added to your account and other players
--- still see your real loadout. Re-equip the weapon (or respawn) after picking a skin.
--- Skins marked with * have different parts from the weapon and may look wrong.
+-- Rivals Skin Studio v4 (visual only, your screen only).
+-- Run this file; the menu opens. Your picks are remembered through teleports.
+
+local BODY = [==[
+local SN = ...
+
+-- Rivals Skin Studio v4 (visual only, your screen only).
+-- Four loadout slots: pick a weapon and a skin for each. The skin's model, animations and sounds
+-- are swapped locally. Nothing is added to your account and other players see your real loadout.
+-- Choices are remembered and re-applied after every teleport (until you close Roblox).
 
 local RS = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local LogService = game:GetService("LogService")
 local Debris = game:GetService("Debris")
 local lp = Players.LocalPlayer
 local env = getgenv()
+local AUTO = env.SN_V4_Auto == true
+env.SN_V4_Auto = nil
+local BODY = env.SN_V4_BODY
+local SLOT_COUNT = 4
+local CLASS_ORDER = {"Primary", "Secondary", "Melee", "Utility"}
 
--- undo older runs of this tool and the earlier test scripts
-for _, fnName in ipairs({"SN_SkinOff", "SN_Off", "SN_SndOff"}) do
-    if typeof(env[fnName]) == "function" then
-        pcall(env[fnName])
+local function say(msg)
+    print("[SN] " .. tostring(msg))
+end
+
+-- stop anything left over from older versions or an earlier run of this one
+for _, name in ipairs({"SN_V4_Off", "SN_SkinOff", "SN_Off", "SN_SndOff"}) do
+    if typeof(env[name]) == "function" then
+        pcall(env[name])
     end
 end
 
-repeat task.wait() until game:IsLoaded()
-local Modules = RS:WaitForChild("Modules")
+local conns = {}
+local function keep(c)
+    table.insert(conns, c)
+    return c
+end
+local closing = false
+
+----------------------------------------------------------------------------------------------------
+-- wait for the game
+----------------------------------------------------------------------------------------------------
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+local Modules = RS:WaitForChild("Modules", 60)
+local playerScripts = lp:WaitForChild("PlayerScripts", 60)
+local assets = playerScripts and playerScripts:WaitForChild("Assets", 60)
+local root = assets and assets:WaitForChild("ViewModels", 60)
+local animLib = Modules and Modules:WaitForChild("AnimationLibrary", 60)
+local callbacks = animLib and animLib:WaitForChild("SoundCallbacks", 60)
+if not (Modules and root and callbacks) then
+    SN:Notify({Title = "Skin Studio", Content = "This place has no weapon assets, nothing to do here.", Duration = 6})
+    return
+end
+
 local CosmeticLibrary = require(Modules:WaitForChild("CosmeticLibrary"))
 local ItemLibrary = require(Modules:WaitForChild("ItemLibrary"))
-local root = lp:WaitForChild("PlayerScripts"):WaitForChild("Assets"):WaitForChild("ViewModels")
-local callbacks = Modules:WaitForChild("AnimationLibrary"):WaitForChild("SoundCallbacks")
+local AnimationLibrary = require(Modules:WaitForChild("AnimationLibrary"))
+local animInfo = AnimationLibrary.Info
 
--- index every weapon and skin model before anything is swapped
+local waited = os.clock()
+while #root:GetDescendants() < 50 and os.clock() - waited < 20 do
+    task.wait(0.25)
+end
+
+----------------------------------------------------------------------------------------------------
+-- index weapons and skins
+----------------------------------------------------------------------------------------------------
 local modelOf = {}
 for _, d in ipairs(root:GetDescendants()) do
     if d:IsA("Model") and d.Parent and d.Parent:IsA("Folder") then
@@ -35,22 +80,44 @@ for _, d in ipairs(root:GetDescendants()) do
 end
 
 local skinsOf = {}
+local classOf = {}
 local weaponList = {}
 for name, c in pairs(CosmeticLibrary.Cosmetics) do
     if c.Type == "Skin" and c.ItemName and modelOf[name] and modelOf[c.ItemName] then
         if not skinsOf[c.ItemName] then
             skinsOf[c.ItemName] = {}
             table.insert(weaponList, c.ItemName)
+            local item = ItemLibrary.Items[c.ItemName]
+            classOf[c.ItemName] = item and item.Class or "Other"
         end
         table.insert(skinsOf[c.ItemName], name)
     end
 end
-table.sort(weaponList)
 for _, list in pairs(skinsOf) do
     table.sort(list)
 end
+local classRank = {}
+for i, c in ipairs(CLASS_ORDER) do
+    classRank[c] = i
+end
+table.sort(weaponList, function(a, b)
+    local ra, rb = classRank[classOf[a]] or 9, classRank[classOf[b]] or 9
+    if ra ~= rb then
+        return ra < rb
+    end
+    return a < b
+end)
 
--- a skin has the same parts as its weapon when the sub-model names match
+local weaponLabels = {}
+local weaponOfLabel = {}
+local labelOfWeapon = {}
+for _, w in ipairs(weaponList) do
+    local label = w .. "  -  " .. tostring(classOf[w])
+    table.insert(weaponLabels, label)
+    weaponOfLabel[label] = w
+    labelOfWeapon[w] = label
+end
+
 local sigCache = {}
 local function signature(name)
     if sigCache[name] then
@@ -87,49 +154,239 @@ local function animationsOf(name)
     return {}
 end
 
-local state = {models = {}, choice = {}}
+----------------------------------------------------------------------------------------------------
+-- saved loadout (survives teleports)
+----------------------------------------------------------------------------------------------------
+local saved = env.SN_V4_Loadout
+if typeof(saved) ~= "table" then
+    saved = {stamp = 0, seq = 0}
+end
+env.SN_V4_Loadout = saved
 
--- models --------------------------------------------------------------------
+local function defaultWeaponFor(i)
+    for _, w in ipairs(weaponList) do
+        if classOf[w] == CLASS_ORDER[i] then
+            return w
+        end
+    end
+    return weaponList[i] or weaponList[1]
+end
 
-local function clearModels(weapon)
-    for _, v in ipairs(victimsOf(weapon)) do
-        local rec = state.models[v]
-        if rec then
-            if rec.fake then
-                rec.fake:Destroy()
-            end
+for i = 1, SLOT_COUNT do
+    local s = saved[i]
+    if typeof(s) ~= "table" or not skinsOf[s.weapon] then
+        saved[i] = {weapon = defaultWeaponFor(i), n = 0}
+    elseif s.skin and not (modelOf[s.skin] and CosmeticLibrary.Cosmetics[s.skin] and CosmeticLibrary.Cosmetics[s.skin].ItemName == s.weapon) then
+        s.skin = nil
+    end
+end
+
+local function touch(i)
+    saved.seq = (saved.seq or 0) + 1
+    saved[i].n = saved.seq
+    saved.stamp = os.time()
+end
+
+local function buildChoice()
+    local list = {}
+    for i = 1, SLOT_COUNT do
+        local s = saved[i]
+        if s and s.weapon and s.skin then
+            table.insert(list, s)
+        end
+    end
+    table.sort(list, function(a, b)
+        return (a.n or 0) < (b.n or 0)
+    end)
+    local c = {}
+    for _, s in ipairs(list) do
+        c[s.weapon] = s.skin
+    end
+    return c
+end
+
+local choice = buildChoice()
+
+----------------------------------------------------------------------------------------------------
+-- models
+----------------------------------------------------------------------------------------------------
+local swaps = {}
+
+local function revertModels()
+    for _, rec in pairs(swaps) do
+        if rec.fake then
+            rec.fake:Destroy()
+        end
+        if rec.orig and rec.parent then
             rec.orig.Parent = rec.parent
-            state.models[v] = nil
         end
     end
+    swaps = {}
 end
 
-local function applyModels(weapon, skin)
-    clearModels(weapon)
-    local source = modelOf[skin]
-    for _, v in ipairs(victimsOf(weapon)) do
-        if v ~= skin then
-            local orig = modelOf[v]
-            local parent = orig.Parent
-            local fake = source:Clone()
-            fake.Name = v
-            orig.Parent = nil
-            fake.Parent = parent
-            state.models[v] = {orig = orig, parent = parent, fake = fake}
+local function applyModels()
+    revertModels()
+    local weapons = 0
+    for weapon, skin in pairs(choice) do
+        local src = modelOf[skin]
+        if src then
+            for _, v in ipairs(victimsOf(weapon)) do
+                if v ~= skin and modelOf[v] and not swaps[v] then
+                    local orig = modelOf[v]
+                    local parent = orig.Parent
+                    local fake = src:Clone()
+                    fake.Name = v
+                    orig.Parent = nil
+                    fake.Parent = parent
+                    swaps[v] = {orig = orig, parent = parent, fake = fake}
+                end
+            end
+            weapons = weapons + 1
         end
     end
+    -- every weapon the game may look up must still resolve, otherwise undo everything
+    for weapon in pairs(choice) do
+        for _, v in ipairs(victimsOf(weapon)) do
+            if modelOf[v] then
+                local found = root:FindFirstChild(v, true)
+                if not found or not found:IsA("Model") then
+                    revertModels()
+                    return false, "could not verify " .. v .. " afterwards, so everything was put back"
+                end
+            end
+        end
+    end
+    return true, weapons
 end
 
--- sounds --------------------------------------------------------------------
--- The game keeps its own loaded copy of its sound scripts, so they can't be swapped.
--- Instead: when the game plays the default sound of an event, remove it and run the
--- chosen skin's sound script for that event ourselves.
+----------------------------------------------------------------------------------------------------
+-- animations: play the skin's own animation next to the default one
+----------------------------------------------------------------------------------------------------
+local opts = {anim = true, sound = true, showDiff = true}
 
-local function norm(id)
+local function idKey(id)
     return tostring(id):match("%d+")
 end
 
+local function heldInfo()
+    local vms = workspace:FindFirstChild("ViewModels")
+    local fp = vms and vms:FindFirstChild("FirstPerson")
+    local m = fp and fp:GetChildren()[1]
+    if not m then
+        return nil
+    end
+    local parts = string.split(m.Name, " - ")
+    if #parts >= 3 then
+        return parts[2], parts[3], m
+    end
+    return nil
+end
+
+local mirror = {handled = {}, tracks = {}, ours = {}, map = {}}
+
+local function resetMirror()
+    for _, mt in pairs(mirror.tracks) do
+        pcall(function()
+            mt:Stop(0)
+        end)
+    end
+    mirror = {handled = {}, tracks = {}, ours = {}, map = {}}
+end
+
+local function buildAnimMap(equipped, chosen)
+    local map = {}
+    local defA, skinA = animationsOf(equipped), animationsOf(chosen)
+    for event, defName in pairs(defA) do
+        local skinName = skinA[event]
+        if typeof(defName) == "string" and typeof(skinName) == "string" and defName ~= skinName then
+            local di, si = animInfo[defName], animInfo[skinName]
+            if di and si and idKey(di.AnimationID) ~= idKey(si.AnimationID) then
+                map[idKey(di.AnimationID)] = {id = si.AnimationID, event = event, name = skinName}
+            end
+        end
+    end
+    return map
+end
+
+local function startMirror(gameTrack, entry)
+    local mt = mirror.tracks[entry.id]
+    if not mt then
+        local anim = Instance.new("Animation")
+        anim.AnimationId = entry.id
+        local ok, res = pcall(function()
+            return mirror.animator:LoadAnimation(anim)
+        end)
+        if not ok or not res then
+            say("could not load the skin animation for " .. tostring(entry.event))
+            mirror.map[idKey(gameTrack.Animation.AnimationId)] = nil
+            return
+        end
+        mt = res
+        mirror.tracks[entry.id] = mt
+        mirror.ours[mt] = true
+    end
+    mt.Priority = gameTrack.Priority
+    mt.Looped = gameTrack.Looped
+    if mt.IsPlaying then
+        mt.TimePosition = 0
+    else
+        mt:Play(0.1, 1, gameTrack.Speed)
+    end
+    gameTrack:AdjustWeight(0.001, 0)
+    mirror.handled[gameTrack] = mt
+end
+
+keep(RunService.Heartbeat:Connect(function()
+    if closing then
+        return
+    end
+    local weapon, equipped, model = heldInfo()
+    local animator = model and model:FindFirstChild("AnimationController")
+    animator = animator and animator:FindFirstChildOfClass("Animator")
+    local chosen = weapon and choice[weapon]
+    if not opts.anim or not animator or not chosen or chosen == equipped then
+        if mirror.animator then
+            resetMirror()
+        end
+        return
+    end
+    if mirror.animator ~= animator or mirror.chosen ~= chosen or mirror.equipped ~= equipped then
+        resetMirror()
+        mirror.animator, mirror.chosen, mirror.equipped = animator, chosen, equipped
+        mirror.map = buildAnimMap(equipped, chosen)
+    end
+    if next(mirror.map) == nil then
+        return
+    end
+    for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
+        if not mirror.ours[tr] and not mirror.handled[tr] then
+            local a = tr.Animation
+            local entry = a and mirror.map[idKey(a.AnimationId)]
+            if entry then
+                startMirror(tr, entry)
+            end
+        end
+    end
+    for gt, mt in pairs(mirror.handled) do
+        if not gt.IsPlaying then
+            mt:Stop(0.1)
+            mirror.handled[gt] = nil
+        else
+            if gt.WeightTarget > 0.01 then
+                gt:AdjustWeight(0.001, 0)
+            end
+            if mt.IsPlaying and math.abs(mt.TimePosition - gt.TimePosition) > 0.2 then
+                mt.TimePosition = gt.TimePosition
+            end
+        end
+    end
+end))
+
+----------------------------------------------------------------------------------------------------
+-- sounds: replace the default weapon sounds with the skin's own
+----------------------------------------------------------------------------------------------------
 local recCache = {}
+
 local function record(name)
     if recCache[name] ~= nil then
         return recCache[name] or nil
@@ -150,7 +407,7 @@ local function record(name)
                 end,
             })
             fake.CreateSound = function(_, id)
-                local n = norm(id)
+                local n = idKey(id)
                 if n then
                     table.insert(ids, n)
                     set[n] = true
@@ -207,40 +464,23 @@ local function playLive(name, template)
     task.spawn(pcall, info.fn, live, 1, {})
 end
 
-local function heldWeapon()
-    local vms = workspace:FindFirstChild("ViewModels")
-    local fp = vms and vms:FindFirstChild("FirstPerson")
-    local m = fp and fp:GetChildren()[1]
-    if not m then
-        return nil
-    end
-    local parts = string.split(m.Name, " - ")
-    if #parts >= 3 then
-        return parts[2], parts[3]
-    end
-    return nil
-end
-
 local activeUntil = 0
 local activeSet = nil
 
 local function onSound(snd)
-    if not snd:IsA("Sound") or snd:GetAttribute("SN_own") then
+    if closing or not opts.sound or not snd:IsA("Sound") or snd:GetAttribute("SN_own") then
         return
     end
     task.defer(function()
-        if not snd.Parent or snd:GetAttribute("SN_own") then
+        if closing or not snd.Parent or snd:GetAttribute("SN_own") then
             return
         end
-        local id = norm(snd.SoundId)
+        local id = idKey(snd.SoundId)
         if not id then
             return
         end
-        local weapon, equipped = heldWeapon()
-        if not weapon then
-            return
-        end
-        local chosen = state.choice[weapon]
+        local weapon, equipped = heldInfo()
+        local chosen = weapon and choice[weapon]
         if not chosen or chosen == equipped then
             return
         end
@@ -273,159 +513,439 @@ local function onSound(snd)
             snd:Destroy()
             activeUntil = now + pick.info.total + 0.3
             activeSet = pick.info.set
-            print("[SN] sounds: " .. pick.defName .. " -> " .. pick.skinName)
+            say("sound: " .. pick.defName .. " -> " .. pick.skinName)
             playLive(pick.skinName, template)
         end
     end)
 end
 
-if env.SN_SkinConn then
-    env.SN_SkinConn:Disconnect()
-end
-env.SN_SkinConn = game.DescendantAdded:Connect(onSound)
+keep(game.DescendantAdded:Connect(onSound))
 
--- apply / reset --------------------------------------------------------------
+----------------------------------------------------------------------------------------------------
+-- diagnostics
+----------------------------------------------------------------------------------------------------
+local errorLog = {}
+local refreshStatus = function() end
 
-local function applySkin(weapon, skin)
-    applyModels(weapon, skin)
-    state.choice[weapon] = skin
-end
-
-local function resetWeapon(weapon)
-    clearModels(weapon)
-    state.choice[weapon] = nil
-end
-
-local function resetAll()
-    for _, w in ipairs(weaponList) do
-        resetWeapon(w)
+keep(LogService.MessageOut:Connect(function(msg, kind)
+    if closing or msg:sub(1, 5) == "[SN] " or msg:sub(1, 9) == "[SN][game" then
+        return
     end
-    if env.SN_SkinConn then
-        env.SN_SkinConn:Disconnect()
-        env.SN_SkinConn = nil
+    if kind == Enum.MessageType.MessageError or kind == Enum.MessageType.MessageWarning then
+        local m = msg:lower()
+        if m:find("viewmodel") or m:find("clientitem") or m:find("animation") or m:find("itemmodel") or m:find("lookthrough") then
+            table.insert(errorLog, 1, os.date("%H:%M:%S") .. "  " .. msg:sub(1, 110))
+            while #errorLog > 8 do
+                table.remove(errorLog)
+            end
+            print("[SN][game] " .. msg:sub(1, 200))
+            refreshStatus()
+        end
     end
+end))
+
+local function shortName(full)
+    local parts = string.split(full, " - ")
+    if #parts >= 3 then
+        return parts[2] .. " (" .. parts[3] .. ")"
+    end
+    return full
 end
 
-env.SN_SkinOff = resetAll
-env.SN_SkinApply = applySkin
+local function scanBuilt()
+    local out = {}
+    local tmp = RS:FindFirstChild("Assets")
+    tmp = tmp and tmp:FindFirstChild("Temp")
+    tmp = tmp and tmp:FindFirstChild("ViewModels")
+    if tmp then
+        for _, m in ipairs(tmp:GetChildren()) do
+            if m.Name:find(lp.Name, 1, true) then
+                table.insert(out, shortName(m.Name))
+            end
+        end
+    end
+    local vms = workspace:FindFirstChild("ViewModels")
+    local fp = vms and vms:FindFirstChild("FirstPerson")
+    if fp then
+        for _, m in ipairs(fp:GetChildren()) do
+            table.insert(out, shortName(m.Name) .. "  [in hand]")
+        end
+    end
+    return out
+end
 
--- menu -----------------------------------------------------------------------
+task.spawn(function()
+    local a = RS:WaitForChild("Assets", 60)
+    local t = a and a:WaitForChild("Temp", 60)
+    local f = t and t:WaitForChild("ViewModels", 60)
+    if f and not closing then
+        keep(f.ChildAdded:Connect(function(m)
+            say("game built: " .. shortName(m.Name))
+            refreshStatus()
+        end))
+    end
+end)
+
+----------------------------------------------------------------------------------------------------
+-- keep the loadout across teleports
+----------------------------------------------------------------------------------------------------
+local function serializeLoadout()
+    local parts = {"stamp=" .. tostring(saved.stamp or 0), "seq=" .. tostring(saved.seq or 0)}
+    for i = 1, SLOT_COUNT do
+        local s = saved[i]
+        if s then
+            local skin = s.skin and string.format("%q", s.skin) or "nil"
+            table.insert(parts, "[" .. i .. "]={weapon=" .. string.format("%q", s.weapon) .. ",skin=" .. skin .. ",n=" .. tostring(s.n or 0) .. "}")
+        end
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function queueSelf()
+    if not queue_on_teleport or not BODY then
+        return false
+    end
+    local code = "local SN = loadstring(game:HttpGet(\"https://scriptnow.net/ui/v1.luau\"))()\n"
+        .. "getgenv().SN_V4_Auto = true\n"
+        .. "getgenv().SN_V4_BODY = " .. string.format("%q", BODY) .. "\n"
+        .. "local emb = " .. serializeLoadout() .. "\n"
+        .. "local cur = getgenv().SN_V4_Loadout\n"
+        .. "if typeof(cur) ~= \"table\" or (cur.stamp or 0) < (emb.stamp or 0) then getgenv().SN_V4_Loadout = emb end\n"
+        .. "loadstring(getgenv().SN_V4_BODY)(SN)\n"
+    local ok = pcall(queue_on_teleport, code)
+    return ok
+end
+
+keep(lp.OnTeleport:Connect(function(state)
+    if state == Enum.TeleportState.Started then
+        queueSelf()
+    end
+end))
+local queuedAtStart = false
+if not AUTO then
+    queuedAtStart = queueSelf()
+end
+
+----------------------------------------------------------------------------------------------------
+-- apply what was saved before the menu even opens
+----------------------------------------------------------------------------------------------------
+local applyOk, applyInfo = applyModels()
+if not applyOk then
+    say("apply failed: " .. tostring(applyInfo))
+else
+    say("loadout applied: " .. tostring(applyInfo) .. " weapon(s) in place " .. tostring(game.PlaceId))
+end
+
+----------------------------------------------------------------------------------------------------
+-- menu
+----------------------------------------------------------------------------------------------------
+local Theme = {
+    Background = Color3.fromRGB(12, 11, 20),
+    Sidebar = Color3.fromRGB(18, 16, 30),
+    Element = Color3.fromRGB(27, 24, 46),
+    ElementHover = Color3.fromRGB(40, 35, 68),
+    Well = Color3.fromRGB(16, 14, 27),
+    Text = Color3.fromRGB(240, 238, 255),
+    SubText = Color3.fromRGB(150, 142, 185),
+    Accent = Color3.fromRGB(167, 108, 255),
+    Switch = Color3.fromRGB(0, 224, 200),
+    Glass = 0.1,
+}
+
+local rarityColor = {
+    Common = Color3.fromRGB(170, 170, 180),
+    Uncommon = Color3.fromRGB(100, 210, 120),
+    Rare = Color3.fromRGB(80, 150, 255),
+    Epic = Color3.fromRGB(180, 100, 255),
+    Legendary = Color3.fromRGB(255, 176, 50),
+    Mythical = Color3.fromRGB(255, 80, 100),
+}
 
 local Window = SN:CreateWindow({
-    Title = "Rivals Skins",
-    Subtitle = "models + sounds, visual only",
-    Size = UDim2.fromOffset(470, 460),
+    Title = "Rivals Skin Studio",
+    Subtitle = "v4  -  visual only",
+    Size = UDim2.fromOffset(540, 450),
+    Theme = Theme,
+    OnClose = function()
+        closing = true
+    end,
 })
-local Tab = Window:CreateTab({Name = "Skins", Icon = "palette"})
+
+local loadoutTab = Window:CreateTab({Name = "Loadout", Icon = "swords"})
+local statusTab = Window:CreateTab({Name = "Status", Icon = "activity"})
+local settingsTab = Window:CreateTab({Name = "Settings", Icon = "settings"})
 
 local ready = false
 local slots = {}
 
-local function displayOf(weapon, skin)
+local previewSec = loadoutTab:CreateSection("Preview")
+local previewImg = previewSec:CreateImage({Image = "rbxthumb://type=GameIcon&id=" .. tostring(game.GameId) .. "&w=150&h=150"})
+local previewLabel = previewSec:CreateLabel("Pick a skin in any slot to preview it")
+
+local function updatePreview(weapon, skin)
+    local c = skin and CosmeticLibrary.Cosmetics[skin]
+    if not c then
+        previewLabel:SetText("Default " .. tostring(weapon))
+        return
+    end
+    if c.Image then
+        previewImg:Set(c.Image)
+    end
+    previewLabel:SetText(skin .. "  -  " .. tostring(c.Rarity) .. "  -  " .. tostring(weapon), rarityColor[tostring(c.Rarity)])
+end
+
+local statSkins = statusTab:CreateStat({Name = "Skins active", Value = 0, Suffix = " / " .. SLOT_COUNT})
+local statusLabel = statusTab:CreateLabel("Starting up")
+local builtPara = statusTab:CreateParagraph({Title = "Weapons the game built for you", Content = "Press Scan after you spawn."})
+local errPara = statusTab:CreateParagraph({Title = "Game errors about weapons", Content = "None so far."})
+
+local function activeCount()
+    local n = 0
+    for i = 1, SLOT_COUNT do
+        if saved[i] and saved[i].skin then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+refreshStatus = function()
+    if closing then
+        return
+    end
+    statSkins:Set(activeCount())
+    if #errorLog == 0 then
+        errPara:Set({Title = "Game errors about weapons", Content = "None so far."})
+    else
+        errPara:Set({Title = "Game errors about weapons (" .. #errorLog .. ")", Content = table.concat(errorLog, "\n")})
+    end
+end
+
+local function runApply(why)
+    choice = buildChoice()
+    local ok, info = applyModels()
+    resetMirror()
+    if ok then
+        statusLabel:SetText(why .. "  -  " .. tostring(info) .. " weapon(s) swapped. Applies the next time the game builds your weapons (spawn or round start).", Theme.Switch)
+    else
+        statusLabel:SetText("Problem: " .. tostring(info), Color3.fromRGB(255, 90, 110))
+        SN:Notify({Title = "Skin Studio", Content = tostring(info), Duration = 6})
+    end
+    refreshStatus()
+end
+
+local function skinLabel(weapon, skin)
     if compatible(weapon, skin) then
         return skin
     end
     return skin .. " *"
 end
 
-local status = Tab:CreateLabel("Pick up to 4 weapons and a skin for each, then re-equip.")
-Tab:CreateLabel("* = different parts from the weapon, may look wrong")
-
-local function pickDefault(preferred, index)
-    if skinsOf[preferred] then
-        return preferred
-    end
-    return weaponList[index] or weaponList[1]
-end
-
-local function createSlot(index, defaultWeapon)
-    local slot = {weapon = defaultWeapon, shown = {}, suppress = false}
-    local section = Tab:CreateSection("Slot " .. tostring(index))
-
-    local function options(weapon)
-        slot.shown = {}
-        local list = {"Default"}
-        for _, s in ipairs(skinsOf[weapon] or {}) do
-            local label = displayOf(weapon, s)
+local function skinOptions(slot)
+    slot.shown = {}
+    local list = {"Default"}
+    local current = saved[slot.index].skin
+    for _, s in ipairs(skinsOf[slot.weapon] or {}) do
+        if opts.showDiff or compatible(slot.weapon, s) or s == current then
+            local label = skinLabel(slot.weapon, s)
             slot.shown[label] = s
             table.insert(list, label)
         end
-        return list
     end
+    return list
+end
 
-    local function releaseWeapon(weapon)
-        for _, other in ipairs(slots) do
-            if other ~= slot and other.weapon == weapon then
-                return
-            end
-        end
-        resetWeapon(weapon)
-    end
+local function createSlot(index)
+    local data = saved[index]
+    local slot = {index = index, weapon = data.weapon, suppress = false, shown = {}}
+    local sec = loadoutTab:CreateSection("Slot " .. index)
 
-    section:CreateDropdown({
+    slot.weaponDrop = sec:CreateDropdown({
         Name = "Weapon",
-        Options = weaponList,
-        Default = defaultWeapon,
-        Callback = function(value)
-            if not ready or value == slot.weapon then
+        Options = weaponLabels,
+        Default = labelOfWeapon[data.weapon],
+        Callback = function(label)
+            local w = weaponOfLabel[label]
+            if closing or not ready or slot.suppress or not w or w == slot.weapon then
                 return
             end
-            releaseWeapon(slot.weapon)
-            slot.weapon = value
+            slot.weapon = w
+            data.weapon = w
+            data.skin = nil
+            touch(index)
             slot.suppress = true
-            slot.skinDrop:Refresh(options(value), false)
-            local choice = state.choice[value]
-            slot.skinDrop:Set(choice and displayOf(value, choice) or "Default", true)
+            slot.skinDrop:Refresh(skinOptions(slot), false)
+            slot.skinDrop:Set("Default", true)
             slot.suppress = false
-            status:SetText("Slot " .. tostring(index) .. ": " .. value .. " (" .. tostring(choice or "default") .. ")")
+            for _, other in ipairs(slots) do
+                if other ~= slot and other.weapon == w and saved[other.index].skin then
+                    SN:Notify({Title = "Skin Studio", Content = w .. " is also in slot " .. other.index .. ". Only the newest pick applies.", Duration = 5})
+                end
+            end
+            updatePreview(w, nil)
+            runApply("Slot " .. index .. " set to " .. w)
         end,
     })
 
-    slot.skinDrop = section:CreateDropdown({
+    slot.skinDrop = sec:CreateDropdown({
         Name = "Skin",
-        Options = options(defaultWeapon),
-        Default = "Default",
-        Callback = function(value)
-            if not ready or slot.suppress then
+        Options = skinOptions(slot),
+        Default = data.skin and skinLabel(slot.weapon, data.skin) or "Default",
+        Callback = function(label)
+            if closing or not ready or slot.suppress then
                 return
             end
-            local weapon = slot.weapon
-            if value == "Default" then
-                resetWeapon(weapon)
-                status:SetText("Slot " .. tostring(index) .. ": " .. weapon .. " default")
+            local skin = slot.shown[label]
+            if label == "Default" then
+                data.skin = nil
+            elseif skin then
+                data.skin = skin
+            else
                 return
             end
-            local skin = slot.shown[value]
-            if not skin then
-                return
-            end
-            applySkin(weapon, skin)
-            status:SetText("Slot " .. tostring(index) .. ": " .. weapon .. " -> " .. skin .. ". Re-equip to see it.")
+            touch(index)
+            updatePreview(slot.weapon, data.skin)
+            runApply("Slot " .. index .. ": " .. slot.weapon .. " -> " .. (data.skin or "default"))
         end,
     })
 
     table.insert(slots, slot)
 end
 
-local preferred = {"Assault Rifle", "Revolver", "Knife", "Grenade"}
-for i = 1, 4 do
-    createSlot(i, pickDefault(preferred[i], i))
+for i = 1, SLOT_COUNT do
+    createSlot(i)
 end
 
-Tab:CreateButton({
-    Name = "Reset everything",
+loadoutTab:CreateLabel("* = different parts from the weapon, may look off")
+
+statusTab:CreateButton({
+    Name = "Scan my built weapons",
     Callback = function()
-        for _, w in ipairs(weaponList) do
-            resetWeapon(w)
+        local names = scanBuilt()
+        if #names == 0 then
+            builtPara:Set({Title = "Weapons the game built for you", Content = "Nothing yet. Spawn into the range or a match first."})
+        else
+            builtPara:Set({Title = "Weapons the game built for you (" .. #names .. ")", Content = table.concat(names, "\n")})
         end
-        for _, slot in ipairs(slots) do
-            slot.suppress = true
-            slot.skinDrop:Set("Default", true)
-            slot.suppress = false
-        end
-        status:SetText("All weapons back to default")
     end,
 })
 
+statusTab:CreateButton({
+    Name = "Re-apply my loadout",
+    Callback = function()
+        runApply("Re-applied")
+    end,
+})
+
+statusTab:CreateButton({
+    Name = "Reset everything to default",
+    Callback = function()
+        for _, slot in ipairs(slots) do
+            saved[slot.index].skin = nil
+            touch(slot.index)
+            slot.suppress = true
+            slot.skinDrop:Refresh(skinOptions(slot), false)
+            slot.skinDrop:Set("Default", true)
+            slot.suppress = false
+        end
+        runApply("Reset")
+    end,
+})
+
+settingsTab:CreateToggle({
+    Name = "Skin animations",
+    Default = true,
+    Callback = function(on)
+        if closing then
+            return
+        end
+        opts.anim = on
+        if not on then
+            resetMirror()
+        end
+    end,
+})
+
+settingsTab:CreateToggle({
+    Name = "Skin sounds",
+    Default = true,
+    Callback = function(on)
+        if closing then
+            return
+        end
+        opts.sound = on
+    end,
+})
+
+settingsTab:CreateToggle({
+    Name = "List skins with different parts (*)",
+    Default = true,
+    Callback = function(on)
+        if closing or not ready then
+            return
+        end
+        opts.showDiff = on
+        for _, slot in ipairs(slots) do
+            slot.suppress = true
+            slot.skinDrop:Refresh(skinOptions(slot), true)
+            slot.suppress = false
+        end
+    end,
+})
+
+settingsTab:CreateParagraph({
+    Title = "How it works",
+    Content = "Your picks are remembered through teleports and re-applied before the game builds your weapons. New skins show the next time you spawn. Press RightShift to hide this window.",
+})
+
+settingsTab:CreateButton({
+    Name = "Unload and restore originals",
+    Callback = function()
+        if typeof(env.SN_V4_Off) == "function" then
+            env.SN_V4_Off()
+        end
+    end,
+})
+
+env.SN_V4_Off = function()
+    closing = true
+    for _, c in ipairs(conns) do
+        pcall(function()
+            c:Disconnect()
+        end)
+    end
+    conns = {}
+    resetMirror()
+    revertModels()
+    pcall(function()
+        SN:Reset()
+    end)
+end
+
 ready = true
-SN:Notify({Title = "Rivals Skins", Content = tostring(#weaponList) .. " weapons loaded", Duration = 4})
+refreshStatus()
+if applyOk then
+    statusLabel:SetText("Loadout restored  -  " .. tostring(applyInfo) .. " weapon(s) swapped. Applies the next time the game builds your weapons.", Theme.Switch)
+else
+    statusLabel:SetText("Problem: " .. tostring(applyInfo), Color3.fromRGB(255, 90, 110))
+end
+for _, slot in ipairs(slots) do
+    if saved[slot.index].skin then
+        updatePreview(slot.weapon, saved[slot.index].skin)
+    end
+end
+if AUTO then
+    Window:Toggle(false)
+    SN:Notify({Title = "Skin Studio", Content = "Loadout restored after teleport. RightShift opens the menu.", Duration = 5})
+else
+    SN:Notify({Title = "Skin Studio", Content = tostring(#weaponList) .. " weapons ready" .. (queuedAtStart and "" or "  (teleport restore unavailable)"), Duration = 4})
+end
+]==]
+
+getgenv().SN_V4_BODY = BODY
+local fn, err = loadstring(BODY)
+if not fn then
+    warn("Skin Studio failed to load: " .. tostring(err))
+    return
+end
+fn(SN)
