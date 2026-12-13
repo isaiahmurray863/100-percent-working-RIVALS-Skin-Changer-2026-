@@ -1,0 +1,431 @@
+local SN = loadstring(game:HttpGet("https://scriptnow.net/ui/v1.luau"))()
+
+-- Rivals skin changer v2 (visual + sound, your screen only).
+-- Pick a weapon and a skin; the weapon model is swapped locally and the skin's own
+-- sounds replace the default ones. Nothing is added to your account and other players
+-- still see your real loadout. Re-equip the weapon (or respawn) after picking a skin.
+-- Skins marked with * have different parts from the weapon and may look wrong.
+
+local RS = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local Debris = game:GetService("Debris")
+local lp = Players.LocalPlayer
+local env = getgenv()
+
+-- undo older runs of this tool and the earlier test scripts
+for _, fnName in ipairs({"SN_SkinOff", "SN_Off", "SN_SndOff"}) do
+    if typeof(env[fnName]) == "function" then
+        pcall(env[fnName])
+    end
+end
+
+repeat task.wait() until game:IsLoaded()
+local Modules = RS:WaitForChild("Modules")
+local CosmeticLibrary = require(Modules:WaitForChild("CosmeticLibrary"))
+local ItemLibrary = require(Modules:WaitForChild("ItemLibrary"))
+local root = lp:WaitForChild("PlayerScripts"):WaitForChild("Assets"):WaitForChild("ViewModels")
+local callbacks = Modules:WaitForChild("AnimationLibrary"):WaitForChild("SoundCallbacks")
+
+-- index every weapon and skin model before anything is swapped
+local modelOf = {}
+for _, d in ipairs(root:GetDescendants()) do
+    if d:IsA("Model") and d.Parent and d.Parent:IsA("Folder") then
+        modelOf[d.Name] = d
+    end
+end
+
+local skinsOf = {}
+local weaponList = {}
+for name, c in pairs(CosmeticLibrary.Cosmetics) do
+    if c.Type == "Skin" and c.ItemName and modelOf[name] and modelOf[c.ItemName] then
+        if not skinsOf[c.ItemName] then
+            skinsOf[c.ItemName] = {}
+            table.insert(weaponList, c.ItemName)
+        end
+        table.insert(skinsOf[c.ItemName], name)
+    end
+end
+table.sort(weaponList)
+for _, list in pairs(skinsOf) do
+    table.sort(list)
+end
+
+-- a skin has the same parts as its weapon when the sub-model names match
+local sigCache = {}
+local function signature(name)
+    if sigCache[name] then
+        return sigCache[name]
+    end
+    local names = {}
+    for _, child in ipairs(modelOf[name]:GetChildren()) do
+        if child:IsA("Model") then
+            table.insert(names, child.Name)
+        end
+    end
+    table.sort(names)
+    sigCache[name] = table.concat(names, "|")
+    return sigCache[name]
+end
+
+local function compatible(weapon, skin)
+    return signature(weapon) == signature(skin)
+end
+
+local function victimsOf(weapon)
+    local list = {weapon}
+    for _, s in ipairs(skinsOf[weapon] or {}) do
+        table.insert(list, s)
+    end
+    return list
+end
+
+local function animationsOf(name)
+    local info = ItemLibrary.ViewModels[name]
+    if info and typeof(info.Animations) == "table" then
+        return info.Animations
+    end
+    return {}
+end
+
+local state = {models = {}, choice = {}}
+
+-- models --------------------------------------------------------------------
+
+local function clearModels(weapon)
+    for _, v in ipairs(victimsOf(weapon)) do
+        local rec = state.models[v]
+        if rec then
+            if rec.fake then
+                rec.fake:Destroy()
+            end
+            rec.orig.Parent = rec.parent
+            state.models[v] = nil
+        end
+    end
+end
+
+local function applyModels(weapon, skin)
+    clearModels(weapon)
+    local source = modelOf[skin]
+    for _, v in ipairs(victimsOf(weapon)) do
+        if v ~= skin then
+            local orig = modelOf[v]
+            local parent = orig.Parent
+            local fake = source:Clone()
+            fake.Name = v
+            orig.Parent = nil
+            fake.Parent = parent
+            state.models[v] = {orig = orig, parent = parent, fake = fake}
+        end
+    end
+end
+
+-- sounds --------------------------------------------------------------------
+-- The game keeps its own loaded copy of its sound scripts, so they can't be swapped.
+-- Instead: when the game plays the default sound of an event, remove it and run the
+-- chosen skin's sound script for that event ourselves.
+
+local function norm(id)
+    return tostring(id):match("%d+")
+end
+
+local recCache = {}
+local function record(name)
+    if recCache[name] ~= nil then
+        return recCache[name] or nil
+    end
+    local info = false
+    local mod = callbacks:FindFirstChild(name)
+    if mod and mod:IsA("ModuleScript") then
+        local ok, fn = pcall(require, mod)
+        if ok and typeof(fn) == "function" then
+            local ids = {}
+            local set = {}
+            local total = 0
+            local fake = setmetatable({}, {
+                __index = function()
+                    return function()
+                        return true
+                    end
+                end,
+            })
+            fake.CreateSound = function(_, id)
+                local n = norm(id)
+                if n then
+                    table.insert(ids, n)
+                    set[n] = true
+                end
+            end
+            fake._AnimationWait = function(_, _, d)
+                total = total + (tonumber(d) or 0)
+                return true
+            end
+            pcall(fn, fake, 1, {})
+            info = {fn = fn, ids = ids, set = set, total = total}
+        end
+    end
+    recCache[name] = info
+    return info or nil
+end
+
+local function playLive(name, template)
+    local info = record(name)
+    if not info then
+        return
+    end
+    local live = setmetatable({}, {
+        __index = function()
+            return function()
+                return true
+            end
+        end,
+    })
+    live.CreateSound = function(_, id, vol, pitch)
+        local s = Instance.new("Sound")
+        s.SoundId = tostring(id)
+        s.Volume = tonumber(vol) or 1
+        s.PlaybackSpeed = tonumber(pitch) or 1
+        s:SetAttribute("SN_own", true)
+        local parent = workspace.CurrentCamera
+        if template then
+            s.SoundGroup = template.group
+            s.RollOffMinDistance = template.minDist
+            s.RollOffMaxDistance = template.maxDist
+            if template.parent and template.parent:IsDescendantOf(game) then
+                parent = template.parent
+            end
+        end
+        s.Parent = parent
+        s:Play()
+        Debris:AddItem(s, 8)
+        return s
+    end
+    live._AnimationWait = function(_, _, d)
+        task.wait(tonumber(d) or 0)
+        return true
+    end
+    task.spawn(pcall, info.fn, live, 1, {})
+end
+
+local function heldWeapon()
+    local vms = workspace:FindFirstChild("ViewModels")
+    local fp = vms and vms:FindFirstChild("FirstPerson")
+    local m = fp and fp:GetChildren()[1]
+    if not m then
+        return nil
+    end
+    local parts = string.split(m.Name, " - ")
+    if #parts >= 3 then
+        return parts[2], parts[3]
+    end
+    return nil
+end
+
+local activeUntil = 0
+local activeSet = nil
+
+local function onSound(snd)
+    if not snd:IsA("Sound") or snd:GetAttribute("SN_own") then
+        return
+    end
+    task.defer(function()
+        if not snd.Parent or snd:GetAttribute("SN_own") then
+            return
+        end
+        local id = norm(snd.SoundId)
+        if not id then
+            return
+        end
+        local weapon, equipped = heldWeapon()
+        if not weapon then
+            return
+        end
+        local chosen = state.choice[weapon]
+        if not chosen or chosen == equipped then
+            return
+        end
+        local now = os.clock()
+        if now < activeUntil and activeSet and activeSet[id] then
+            snd:Destroy()
+            return
+        end
+        local defAnim = animationsOf(equipped)
+        local skinAnim = animationsOf(chosen)
+        local count = 0
+        local pick
+        for event, defName in pairs(defAnim) do
+            local skinName = skinAnim[event]
+            if typeof(defName) == "string" and typeof(skinName) == "string" and defName ~= skinName then
+                local d = record(defName)
+                if d and d.ids[1] == id and record(skinName) then
+                    count = count + 1
+                    pick = {defName = defName, skinName = skinName, info = d}
+                end
+            end
+        end
+        if count == 1 then
+            local template = {
+                parent = snd.Parent,
+                group = snd.SoundGroup,
+                minDist = snd.RollOffMinDistance,
+                maxDist = snd.RollOffMaxDistance,
+            }
+            snd:Destroy()
+            activeUntil = now + pick.info.total + 0.3
+            activeSet = pick.info.set
+            print("[SN] sounds: " .. pick.defName .. " -> " .. pick.skinName)
+            playLive(pick.skinName, template)
+        end
+    end)
+end
+
+if env.SN_SkinConn then
+    env.SN_SkinConn:Disconnect()
+end
+env.SN_SkinConn = game.DescendantAdded:Connect(onSound)
+
+-- apply / reset --------------------------------------------------------------
+
+local function applySkin(weapon, skin)
+    applyModels(weapon, skin)
+    state.choice[weapon] = skin
+end
+
+local function resetWeapon(weapon)
+    clearModels(weapon)
+    state.choice[weapon] = nil
+end
+
+local function resetAll()
+    for _, w in ipairs(weaponList) do
+        resetWeapon(w)
+    end
+    if env.SN_SkinConn then
+        env.SN_SkinConn:Disconnect()
+        env.SN_SkinConn = nil
+    end
+end
+
+env.SN_SkinOff = resetAll
+env.SN_SkinApply = applySkin
+
+-- menu -----------------------------------------------------------------------
+
+local Window = SN:CreateWindow({
+    Title = "Rivals Skins",
+    Subtitle = "models + sounds, visual only",
+    Size = UDim2.fromOffset(470, 460),
+})
+local Tab = Window:CreateTab({Name = "Skins", Icon = "palette"})
+
+local ready = false
+local slots = {}
+
+local function displayOf(weapon, skin)
+    if compatible(weapon, skin) then
+        return skin
+    end
+    return skin .. " *"
+end
+
+local status = Tab:CreateLabel("Pick up to 4 weapons and a skin for each, then re-equip.")
+Tab:CreateLabel("* = different parts from the weapon, may look wrong")
+
+local function pickDefault(preferred, index)
+    if skinsOf[preferred] then
+        return preferred
+    end
+    return weaponList[index] or weaponList[1]
+end
+
+local function createSlot(index, defaultWeapon)
+    local slot = {weapon = defaultWeapon, shown = {}, suppress = false}
+    local section = Tab:CreateSection("Slot " .. tostring(index))
+
+    local function options(weapon)
+        slot.shown = {}
+        local list = {"Default"}
+        for _, s in ipairs(skinsOf[weapon] or {}) do
+            local label = displayOf(weapon, s)
+            slot.shown[label] = s
+            table.insert(list, label)
+        end
+        return list
+    end
+
+    local function releaseWeapon(weapon)
+        for _, other in ipairs(slots) do
+            if other ~= slot and other.weapon == weapon then
+                return
+            end
+        end
+        resetWeapon(weapon)
+    end
+
+    section:CreateDropdown({
+        Name = "Weapon",
+        Options = weaponList,
+        Default = defaultWeapon,
+        Callback = function(value)
+            if not ready or value == slot.weapon then
+                return
+            end
+            releaseWeapon(slot.weapon)
+            slot.weapon = value
+            slot.suppress = true
+            slot.skinDrop:Refresh(options(value), false)
+            local choice = state.choice[value]
+            slot.skinDrop:Set(choice and displayOf(value, choice) or "Default", true)
+            slot.suppress = false
+            status:SetText("Slot " .. tostring(index) .. ": " .. value .. " (" .. tostring(choice or "default") .. ")")
+        end,
+    })
+
+    slot.skinDrop = section:CreateDropdown({
+        Name = "Skin",
+        Options = options(defaultWeapon),
+        Default = "Default",
+        Callback = function(value)
+            if not ready or slot.suppress then
+                return
+            end
+            local weapon = slot.weapon
+            if value == "Default" then
+                resetWeapon(weapon)
+                status:SetText("Slot " .. tostring(index) .. ": " .. weapon .. " default")
+                return
+            end
+            local skin = slot.shown[value]
+            if not skin then
+                return
+            end
+            applySkin(weapon, skin)
+            status:SetText("Slot " .. tostring(index) .. ": " .. weapon .. " -> " .. skin .. ". Re-equip to see it.")
+        end,
+    })
+
+    table.insert(slots, slot)
+end
+
+local preferred = {"Assault Rifle", "Revolver", "Knife", "Grenade"}
+for i = 1, 4 do
+    createSlot(i, pickDefault(preferred[i], i))
+end
+
+Tab:CreateButton({
+    Name = "Reset everything",
+    Callback = function()
+        for _, w in ipairs(weaponList) do
+            resetWeapon(w)
+        end
+        for _, slot in ipairs(slots) do
+            slot.suppress = true
+            slot.skinDrop:Set("Default", true)
+            slot.suppress = false
+        end
+        status:SetText("All weapons back to default")
+    end,
+})
+
+ready = true
+SN:Notify({Title = "Rivals Skins", Content = tostring(#weaponList) .. " weapons loaded", Duration = 4})
