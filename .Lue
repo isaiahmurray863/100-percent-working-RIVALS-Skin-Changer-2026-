@@ -1,12 +1,12 @@
 local SN = loadstring(game:HttpGet("https://scriptnow.net/ui/v1.luau"))()
 
--- Rivals Skin Studio v4 (visual only, your screen only).
--- Run this file; the menu opens. Your picks are remembered through teleports.
+-- Rivals Skin Studio v9 (visual only, your screen only). Picked skins also show in the weapon selection screen.
+-- Run this file; the menu opens in game.
 
 local BODY = [==[
 local SN = ...
 
--- Rivals Skin Studio v4 (visual only, your screen only).
+-- Rivals Skin Studio v9 (visual only, your screen only).
 -- Four loadout slots: pick a weapon and a skin for each. The skin's model, animations and sounds
 -- are swapped locally. Nothing is added to your account and other players see your real loadout.
 -- Choices are remembered and re-applied after every teleport (until you close Roblox).
@@ -29,7 +29,7 @@ local function say(msg)
 end
 
 -- stop anything left over from older versions or an earlier run of this one
-for _, name in ipairs({"SN_V4_Off", "SN_SkinOff", "SN_Off", "SN_SndOff"}) do
+for _, name in ipairs({"SN_V4_Off", "SN_SkinOff", "SN_Off", "SN_SndOff", "SN_HYB_OFF"}) do
     if typeof(env[name]) == "function" then
         pcall(env[name])
     end
@@ -154,6 +154,40 @@ local function animationsOf(name)
     return {}
 end
 
+local function idKey(id)
+    return tostring(id):match("%d+")
+end
+
+-- true when the game would hold and animate both skins identically (same hold position, same animations)
+local function sameLook(a, b)
+    local ia, ib = ItemLibrary.ViewModels[a], ItemLibrary.ViewModels[b]
+    if not ia or not ib then
+        return false
+    end
+    if ia.RootPartOffset ~= ib.RootPartOffset then
+        return false
+    end
+    local aa, ab = ia.Animations or {}, ib.Animations or {}
+    for event, nameA in pairs(aa) do
+        local nameB = ab[event]
+        if nameB == nil then
+            return false
+        end
+        if nameB ~= nameA then
+            local ea, eb = animInfo[nameA], animInfo[nameB]
+            if not ea or not eb or idKey(ea.AnimationID) ~= idKey(eb.AnimationID) then
+                return false
+            end
+        end
+    end
+    for event in pairs(ab) do
+        if aa[event] == nil then
+            return false
+        end
+    end
+    return true
+end
+
 ----------------------------------------------------------------------------------------------------
 -- saved loadout (survives teleports)
 ----------------------------------------------------------------------------------------------------
@@ -210,7 +244,9 @@ local choice = buildChoice()
 ----------------------------------------------------------------------------------------------------
 -- models
 ----------------------------------------------------------------------------------------------------
+local opts = {anim = true, sound = true, showDiff = true}
 local swaps = {}
+local skippedCount = 0
 
 local function revertModels()
     for _, rec in pairs(swaps) do
@@ -224,9 +260,115 @@ local function revertModels()
     swaps = {}
 end
 
+-- A skin whose model or animations differ from the equipped one cannot just be dropped in: the game holds it
+-- with the equipped skin's offset and moves it with the equipped skin's joints. So keep the equipped skin's
+-- frame, hide its meshes and move the chosen skin's pieces onto that frame, corrected for both offsets.
+local function c0Of(m)
+    local a = m:GetAttribute("C0")
+    if typeof(a) == "CFrame" then
+        return a
+    end
+    return CFrame.identity
+end
+
+local function offsetOf(name)
+    local i = ItemLibrary.ViewModels[name]
+    if i and typeof(i.RootPartOffset) == "CFrame" then
+        return i.RootPartOffset
+    end
+    return CFrame.identity
+end
+
+local function buildHybrid(stockSrc, keySrc, stockName, keyName)
+    local stock = stockSrc:Clone()
+    local key = keySrc:Clone()
+    local offS, offK = offsetOf(stockName), offsetOf(keyName)
+    local stockKids = {}
+    for _, c in ipairs(stock:GetChildren()) do
+        if c:IsA("Model") and c:FindFirstChild("Primary") then
+            stockKids[c.Name] = c
+        end
+    end
+    local fallback = stockKids.Body
+    if not fallback then
+        for _, c in pairs(stockKids) do
+            fallback = c
+            break
+        end
+    end
+    if not fallback then
+        error("no usable parts in " .. stockName)
+    end
+    local keyAtt = {}
+    for _, d in ipairs(key:GetDescendants()) do
+        if d:IsA("Attachment") then
+            keyAtt[d.Name] = true
+        end
+    end
+    -- hide what the equipped skin draws, keep its joints and attachments
+    for _, c in pairs(stockKids) do
+        for _, d in ipairs(c:GetDescendants()) do
+            if d:IsA("Attachment") then
+                if keyAtt[d.Name] then
+                    d:Destroy()
+                end
+            elseif d:IsA("BasePart") then
+                d.Transparency = 1
+                d.CanCollide = false
+                pcall(function()
+                    d:RemoveTag("Wrappable")
+                end)
+            elseif d:IsA("Beam") or d:IsA("Trail") or d:IsA("ParticleEmitter") or d:IsA("Decal") or d:IsA("Texture") or d:IsA("SurfaceAppearance") or d:IsA("Light") then
+                d:Destroy()
+            end
+        end
+    end
+    -- joints that exist on both skins take the chosen skin's own resting frame, so its own animations line up
+    for _, k in ipairs(key:GetChildren()) do
+        local s = stockKids[k.Name]
+        if s and k:IsA("Model") then
+            s:SetAttribute("C0", offS:Inverse() * offK * c0Of(k))
+            local c1 = k:GetAttribute("C1")
+            s:SetAttribute("C1", typeof(c1) == "CFrame" and c1 or CFrame.identity)
+        end
+    end
+    -- move the chosen skin's pieces onto those joints
+    for _, k in ipairs(key:GetChildren()) do
+        local kPrim = k:IsA("Model") and k:FindFirstChild("Primary")
+        local target = stockKids[k.Name] or fallback
+        local tPrim = target:FindFirstChild("Primary")
+        if kPrim and tPrim then
+            local T = c0Of(target):Inverse() * offS:Inverse() * offK * c0Of(k)
+            local newCF = {}
+            for _, d in ipairs(k:GetDescendants()) do
+                if d:IsA("BasePart") and d ~= kPrim then
+                    newCF[d] = tPrim.CFrame * T * kPrim.CFrame:ToObjectSpace(d.CFrame)
+                end
+            end
+            for d, cf in pairs(newCF) do
+                d.CFrame = cf
+            end
+            for _, ch in ipairs(kPrim:GetChildren()) do
+                if ch:IsA("Attachment") then
+                    ch.CFrame = T * ch.CFrame
+                end
+                ch.Parent = tPrim
+            end
+            for _, ch in ipairs(k:GetChildren()) do
+                if ch ~= kPrim then
+                    ch.Parent = target
+                end
+            end
+        end
+    end
+    key:Destroy()
+    return stock
+end
+
 local function applyModels()
     revertModels()
     local weapons = 0
+    skippedCount = 0
     for weapon, skin in pairs(choice) do
         local src = modelOf[skin]
         if src then
@@ -234,11 +376,24 @@ local function applyModels()
                 if v ~= skin and modelOf[v] and not swaps[v] then
                     local orig = modelOf[v]
                     local parent = orig.Parent
-                    local fake = src:Clone()
-                    fake.Name = v
-                    orig.Parent = nil
-                    fake.Parent = parent
-                    swaps[v] = {orig = orig, parent = parent, fake = fake}
+                    local fake
+                    if sameLook(v, skin) then
+                        fake = src:Clone()
+                    else
+                        local ok, res = pcall(buildHybrid, orig, src, v, skin)
+                        if ok then
+                            fake = res
+                        else
+                            skippedCount = skippedCount + 1
+                            warn("[SN] could not adapt " .. skin .. " onto " .. v .. ": " .. tostring(res))
+                        end
+                    end
+                    if fake then
+                        fake.Name = v
+                        orig.Parent = nil
+                        fake.Parent = parent
+                        swaps[v] = {orig = orig, parent = parent, fake = fake}
+                    end
                 end
             end
             weapons = weapons + 1
@@ -262,11 +417,6 @@ end
 ----------------------------------------------------------------------------------------------------
 -- animations: play the skin's own animation next to the default one
 ----------------------------------------------------------------------------------------------------
-local opts = {anim = true, sound = true, showDiff = true}
-
-local function idKey(id)
-    return tostring(id):match("%d+")
-end
 
 local function heldInfo()
     local vms = workspace:FindFirstChild("ViewModels")
@@ -282,105 +432,7 @@ local function heldInfo()
     return nil
 end
 
-local mirror = {handled = {}, tracks = {}, ours = {}, map = {}}
-
-local function resetMirror()
-    for _, mt in pairs(mirror.tracks) do
-        pcall(function()
-            mt:Stop(0)
-        end)
-    end
-    mirror = {handled = {}, tracks = {}, ours = {}, map = {}}
-end
-
-local function buildAnimMap(equipped, chosen)
-    local map = {}
-    local defA, skinA = animationsOf(equipped), animationsOf(chosen)
-    for event, defName in pairs(defA) do
-        local skinName = skinA[event]
-        if typeof(defName) == "string" and typeof(skinName) == "string" and defName ~= skinName then
-            local di, si = animInfo[defName], animInfo[skinName]
-            if di and si and idKey(di.AnimationID) ~= idKey(si.AnimationID) then
-                map[idKey(di.AnimationID)] = {id = si.AnimationID, event = event, name = skinName}
-            end
-        end
-    end
-    return map
-end
-
-local function startMirror(gameTrack, entry)
-    local mt = mirror.tracks[entry.id]
-    if not mt then
-        local anim = Instance.new("Animation")
-        anim.AnimationId = entry.id
-        local ok, res = pcall(function()
-            return mirror.animator:LoadAnimation(anim)
-        end)
-        if not ok or not res then
-            say("could not load the skin animation for " .. tostring(entry.event))
-            mirror.map[idKey(gameTrack.Animation.AnimationId)] = nil
-            return
-        end
-        mt = res
-        mirror.tracks[entry.id] = mt
-        mirror.ours[mt] = true
-    end
-    mt.Priority = gameTrack.Priority
-    mt.Looped = gameTrack.Looped
-    if mt.IsPlaying then
-        mt.TimePosition = 0
-    else
-        mt:Play(0.1, 1, gameTrack.Speed)
-    end
-    gameTrack:AdjustWeight(0.001, 0)
-    mirror.handled[gameTrack] = mt
-end
-
-keep(RunService.Heartbeat:Connect(function()
-    if closing then
-        return
-    end
-    local weapon, equipped, model = heldInfo()
-    local animator = model and model:FindFirstChild("AnimationController")
-    animator = animator and animator:FindFirstChildOfClass("Animator")
-    local chosen = weapon and choice[weapon]
-    if not opts.anim or not animator or not chosen or chosen == equipped then
-        if mirror.animator then
-            resetMirror()
-        end
-        return
-    end
-    if mirror.animator ~= animator or mirror.chosen ~= chosen or mirror.equipped ~= equipped then
-        resetMirror()
-        mirror.animator, mirror.chosen, mirror.equipped = animator, chosen, equipped
-        mirror.map = buildAnimMap(equipped, chosen)
-    end
-    if next(mirror.map) == nil then
-        return
-    end
-    for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
-        if not mirror.ours[tr] and not mirror.handled[tr] then
-            local a = tr.Animation
-            local entry = a and mirror.map[idKey(a.AnimationId)]
-            if entry then
-                startMirror(tr, entry)
-            end
-        end
-    end
-    for gt, mt in pairs(mirror.handled) do
-        if not gt.IsPlaying then
-            mt:Stop(0.1)
-            mirror.handled[gt] = nil
-        else
-            if gt.WeightTarget > 0.01 then
-                gt:AdjustWeight(0.001, 0)
-            end
-            if mt.IsPlaying and math.abs(mt.TimePosition - gt.TimePosition) > 0.2 then
-                mt.TimePosition = gt.TimePosition
-            end
-        end
-    end
-end))
+local resetMirror = function() end
 
 ----------------------------------------------------------------------------------------------------
 -- sounds: replace the default weapon sounds with the skin's own
@@ -520,6 +572,406 @@ local function onSound(snd)
 end
 
 keep(game.DescendantAdded:Connect(onSound))
+
+----------------------------------------------------------------------------------------------------
+-- exact timing: react the moment the game starts an animation (skin animation + skin sounds together)
+----------------------------------------------------------------------------------------------------
+local ContentProvider = game:GetService("ContentProvider")
+local ours = setmetatable({}, {__mode = "k"})
+local hooked = setmetatable({}, {__mode = "k"})
+local hookInfo = setmetatable({}, {__mode = "k"})
+local mirrorTracks = setmetatable({}, {__mode = "k"})
+local handled = {}
+local startMaps = {}
+
+local function startMapFor(equipped, chosen)
+    local map = {}
+    local defA, skinA = animationsOf(equipped), animationsOf(chosen)
+    for event, defName in pairs(defA) do
+        local skinName = skinA[event]
+        if typeof(defName) == "string" and typeof(skinName) == "string" and defName ~= skinName then
+            local di, si = animInfo[defName], animInfo[skinName]
+            if di and si then
+                local key = idKey(di.AnimationID)
+                if key then
+                    map[key] = {
+                        event = event,
+                        defName = defName,
+                        skinName = skinName,
+                        skinId = si.AnimationID,
+                        differentId = key ~= idKey(si.AnimationID),
+                    }
+                end
+            end
+        end
+    end
+    return map
+end
+
+local function loadMirror(animator, skinId)
+    local per = mirrorTracks[animator]
+    if not per then
+        per = {}
+        mirrorTracks[animator] = per
+    end
+    local mt = per[skinId]
+    if not mt then
+        local anim = Instance.new("Animation")
+        anim.AnimationId = skinId
+        local ok, res = pcall(function()
+            return animator:LoadAnimation(anim)
+        end)
+        if not ok or not res then
+            return nil
+        end
+        mt = res
+        per[skinId] = mt
+        ours[mt] = true
+    end
+    return mt
+end
+
+resetMirror = function()
+    for _, mt in pairs(handled) do
+        pcall(function()
+            mt:Stop(0)
+        end)
+    end
+    handled = {}
+    for _, per in pairs(mirrorTracks) do
+        for _, mt in pairs(per) do
+            pcall(function()
+                mt:Stop(0)
+            end)
+        end
+    end
+    mirrorTracks = setmetatable({}, {__mode = "k"})
+    startMaps = {}
+end
+
+local function mirrorStart(animator, gameTrack, e)
+    local mt = loadMirror(animator, e.skinId)
+    if not mt then
+        return
+    end
+    mt.Priority = gameTrack.Priority
+    mt.Looped = gameTrack.Looped
+    if mt.IsPlaying then
+        mt:Stop(0)
+    end
+    mt:Play(0, 1, gameTrack.Speed)
+    mt.TimePosition = gameTrack.TimePosition
+    pcall(function()
+        gameTrack:AdjustWeight(0.001, 0)
+    end)
+    handled[gameTrack] = mt
+end
+
+local function skinSoundsAt(defName, skinName)
+    local s = record(skinName)
+    if not s then
+        return
+    end
+    local d = record(defName)
+    if d then
+        activeUntil = os.clock() + d.total + 0.3
+        activeSet = d.set
+    end
+    playLive(skinName)
+end
+
+local function onPlayed(info, animator, track)
+    if closing or ours[track] then
+        return
+    end
+    local chosen = choice[info.weapon]
+    if not chosen or chosen == info.equipped then
+        return
+    end
+    local a = track.Animation
+    local key = a and idKey(a.AnimationId)
+    if not key then
+        return
+    end
+    local mk = info.equipped .. "|" .. chosen
+    local map = startMaps[mk]
+    if not map then
+        map = startMapFor(info.equipped, chosen)
+        startMaps[mk] = map
+    end
+    local e = map[key]
+    if not e then
+        return
+    end
+    if opts.sound then
+        skinSoundsAt(e.defName, e.skinName)
+    end
+    if opts.anim and e.differentId then
+        mirrorStart(animator, track, e)
+    end
+end
+
+local function hookModel(model)
+    if not model:IsA("Model") then
+        return
+    end
+    local parts = string.split(model.Name, " - ")
+    if #parts < 3 or parts[1] ~= lp.Name then
+        return
+    end
+    task.spawn(function()
+        local ctrl = model:WaitForChild("AnimationController", 5)
+        local animator = ctrl and ctrl:WaitForChild("Animator", 5)
+        if not animator or hooked[animator] then
+            return
+        end
+        hooked[animator] = true
+        local info = {weapon = parts[2], equipped = parts[3]}
+        hookInfo[animator] = info
+        keep(animator.AnimationPlayed:Connect(function(track)
+            onPlayed(info, animator, track)
+        end))
+        local chosen = choice[info.weapon]
+        if chosen and chosen ~= info.equipped then
+            for _, e in pairs(startMapFor(info.equipped, chosen)) do
+                if e.differentId then
+                    loadMirror(animator, e.skinId)
+                end
+            end
+        end
+    end)
+end
+
+local function hookRoot(r)
+    if not r then
+        return
+    end
+    keep(r.ChildAdded:Connect(hookModel))
+    for _, m in ipairs(r:GetChildren()) do
+        hookModel(m)
+    end
+end
+
+task.spawn(function()
+    local a = RS:WaitForChild("Assets", 30)
+    local t = a and a:WaitForChild("Temp", 30)
+    hookRoot(t and t:WaitForChild("ViewModels", 30))
+    local v = workspace:WaitForChild("ViewModels", 30)
+    if v then
+        hookRoot(v)
+        hookRoot(v:WaitForChild("FirstPerson", 30))
+    end
+end)
+
+-- keep the skin animation in step with the game's, and stop it when the game's stops
+keep(RunService.Heartbeat:Connect(function()
+    if closing then
+        return
+    end
+    for gt, mt in pairs(handled) do
+        local ok = pcall(function()
+            if not gt.IsPlaying then
+                mt:Stop(0.1)
+                handled[gt] = nil
+            else
+                if gt.WeightTarget > 0.01 then
+                    gt:AdjustWeight(0.001, 0)
+                end
+                if mt.IsPlaying then
+                    if math.abs(mt.TimePosition - gt.TimePosition) > 0.05 then
+                        mt.TimePosition = gt.TimePosition
+                    end
+                    if math.abs(mt.Speed - gt.Speed) > 0.01 then
+                        mt:AdjustSpeed(gt.Speed)
+                    end
+                end
+            end
+        end)
+        if not ok then
+            handled[gt] = nil
+        end
+    end
+end))
+
+-- load the picked skins' animations and sounds ahead of time so the first use is instant
+local preloaded = {}
+local function preloadAssets()
+    task.spawn(function()
+        local list = {}
+        for _, skin in pairs(choice) do
+            if not preloaded[skin] then
+                preloaded[skin] = true
+                for _, animName in pairs(animationsOf(skin)) do
+                    local ai = typeof(animName) == "string" and animInfo[animName]
+                    if ai and ai.AnimationID then
+                        local an = Instance.new("Animation")
+                        an.AnimationId = ai.AnimationID
+                        table.insert(list, an)
+                    end
+                    local rec = typeof(animName) == "string" and record(animName)
+                    if rec then
+                        for _, id in ipairs(rec.ids) do
+                            local snd = Instance.new("Sound")
+                            snd.SoundId = "rbxassetid://" .. id
+                            table.insert(list, snd)
+                        end
+                    end
+                end
+            end
+        end
+        if #list > 0 then
+            pcall(function()
+                ContentProvider:PreloadAsync(list)
+            end)
+        end
+        for _, o in ipairs(list) do
+            o:Destroy()
+        end
+    end)
+end
+
+local function prewarmAll()
+    task.spawn(function()
+        for animator, info in pairs(hookInfo) do
+            local chosen = choice[info.weapon]
+            if chosen and chosen ~= info.equipped and animator.Parent then
+                for _, e in pairs(startMapFor(info.equipped, chosen)) do
+                    if e.differentId then
+                        loadMirror(animator, e.skinId)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+preloadAssets()
+
+----------------------------------------------------------------------------------------------------
+-- bottom-right weapon slots: show the picked skin's picture
+----------------------------------------------------------------------------------------------------
+local hudOrig, hudMine = {}, {}
+
+local function hudSet(icon, image)
+    if image then
+        if icon.Image ~= image then
+            if icon.Image ~= hudMine[icon] then
+                hudOrig[icon] = icon.Image
+            end
+            icon.Image = image
+        end
+        hudMine[icon] = image
+    elseif hudMine[icon] then
+        if icon.Image == hudMine[icon] then
+            icon.Image = hudOrig[icon] or icon.Image
+        end
+        hudMine[icon] = nil
+    end
+end
+
+local function hudRestore()
+    for icon, mine in pairs(hudMine) do
+        if icon.Parent and icon.Image == mine then
+            icon.Image = hudOrig[icon] or icon.Image
+        end
+    end
+    hudMine = {}
+end
+
+local function imageOfSkin(skin)
+    local c = skin and CosmeticLibrary.Cosmetics[skin]
+    return c and c.Image and tostring(c.Image) or nil
+end
+
+local function hudStep()
+    local pg = lp:FindFirstChild("PlayerGui")
+    local mg = pg and pg:FindFirstChild("MainGui")
+    local mf = mg and mg:FindFirstChild("MainFrame")
+    local fi = mf and mf:FindFirstChild("FighterInterfaces")
+    local me = fi and fi:FindFirstChild(lp.Name)
+    local br = me and me:FindFirstChild("BottomRight")
+    local c = br and br:FindFirstChild("Container")
+    if not c then
+        return
+    end
+    local hot = c:FindFirstChild("Hotbar")
+    hot = hot and hot:FindFirstChild("Container")
+    if hot then
+        for _, slot in ipairs(hot:GetChildren()) do
+            local icon = slot:FindFirstChild("Icon")
+            if icon and icon:IsA("ImageLabel") then
+                hudSet(icon, imageOfSkin(choice[slot.Name]))
+            end
+        end
+    end
+    local ed = c:FindFirstChild("EquippedDisplay")
+    ed = ed and ed:FindFirstChild("Container")
+    local w = ed and ed:FindFirstChild("Weapon")
+    local wi = w and w:FindFirstChild("Icon")
+    if wi and wi:IsA("ImageLabel") then
+        local weapon = heldInfo()
+        hudSet(wi, imageOfSkin(weapon and choice[weapon]))
+    end
+end
+
+-- weapon selection screen: list icons and the chosen-weapon slots
+local menuWeaponOf = {}
+local menuIconWeapon = {}
+
+local function menuStep()
+    local pg = lp:FindFirstChild("PlayerGui")
+    local mg = pg and pg:FindFirstChild("MainGui")
+    local mf = mg and mg:FindFirstChild("MainFrame")
+    local pages = mf and mf:FindFirstChild("Pages")
+    local pw = pages and pages:FindFirstChild("PickWeaponsList")
+    if not pw then
+        return
+    end
+    local lc = pw:FindFirstChild("ListContainer")
+    local list = lc and lc:FindFirstChild("List")
+    local cont = list and list:FindFirstChild("Container")
+    if cont then
+        for _, slot in ipairs(cont:GetChildren()) do
+            local btn = slot:FindFirstChild("Button")
+            local title = btn and btn:FindFirstChild("Title")
+            local icon = btn and btn:FindFirstChild("Icon")
+            local pic = icon and icon:FindFirstChild("Picture")
+            if pic and pic:IsA("ImageLabel") and title and title:IsA("TextLabel") and title.Text ~= "" then
+                local weapon = title.Text
+                if hudMine[pic] == nil and pic.Image ~= "" then
+                    menuWeaponOf[pic.Image] = weapon
+                end
+                menuIconWeapon[pic] = weapon
+                hudSet(pic, imageOfSkin(choice[weapon]))
+            end
+        end
+    end
+    local cw = pw:FindFirstChild("ChosenWeapons")
+    if cw then
+        for _, slot in ipairs(cw:GetChildren()) do
+            local btn = slot:FindFirstChild("Button")
+            local pic = btn and btn:FindFirstChild("Picture")
+            if pic and pic:IsA("ImageLabel") then
+                local weapon = menuIconWeapon[pic]
+                if hudMine[pic] == nil and pic.Image ~= "" then
+                    weapon = menuWeaponOf[pic.Image]
+                    menuIconWeapon[pic] = weapon
+                end
+                if weapon then
+                    hudSet(pic, imageOfSkin(choice[weapon]))
+                end
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while not closing do
+        pcall(menuStep)
+        pcall(hudStep)
+        task.wait(0.25)
+    end
+end)
 
 ----------------------------------------------------------------------------------------------------
 -- diagnostics
@@ -663,7 +1115,7 @@ local rarityColor = {
 
 local Window = SN:CreateWindow({
     Title = "Rivals Skin Studio",
-    Subtitle = "v4  -  visual only",
+    Subtitle = "v7  -  visual only",
     Size = UDim2.fromOffset(540, 450),
     Theme = Theme,
     OnClose = function()
@@ -725,8 +1177,11 @@ local function runApply(why)
     choice = buildChoice()
     local ok, info = applyModels()
     resetMirror()
+    preloadAssets()
+    prewarmAll()
     if ok then
-        statusLabel:SetText(why .. "  -  " .. tostring(info) .. " weapon(s) swapped. Applies the next time the game builds your weapons (spawn or round start).", Theme.Switch)
+        local extra = skippedCount > 0 and ("  " .. skippedCount .. " variant(s) could not be adapted and were left alone.") or ""
+        statusLabel:SetText(why .. "  -  " .. tostring(info) .. " weapon(s) swapped." .. extra .. " Applies the next time the game builds your weapons.", Theme.Switch)
     else
         statusLabel:SetText("Problem: " .. tostring(info), Color3.fromRGB(255, 90, 110))
         SN:Notify({Title = "Skin Studio", Content = tostring(info), Duration = 6})
@@ -735,10 +1190,11 @@ local function runApply(why)
 end
 
 local function skinLabel(weapon, skin)
-    if compatible(weapon, skin) then
-        return skin
+    local tag = ""
+    if not compatible(weapon, skin) then
+        tag = tag .. " *"
     end
-    return skin .. " *"
+    return skin .. tag
 end
 
 local function skinOptions(slot)
@@ -816,7 +1272,7 @@ for i = 1, SLOT_COUNT do
     createSlot(i)
 end
 
-loadoutTab:CreateLabel("* = different parts from the weapon, may look off")
+loadoutTab:CreateLabel("*  different parts (rebuilt onto your equipped skin so it holds and animates correctly)")
 
 statusTab:CreateButton({
     Name = "Scan my built weapons",
@@ -893,9 +1349,17 @@ settingsTab:CreateToggle({
     end,
 })
 
+settingsTab:CreateButton({
+    Name = "Hide menu (RightShift brings it back)",
+    Callback = function()
+        Window:Toggle(false)
+        SN:Notify({Title = "Skin Studio", Content = "Menu hidden. Press RightShift to open it again.", Duration = 4})
+    end,
+})
+
 settingsTab:CreateParagraph({
     Title = "How it works",
-    Content = "Your picks are remembered through teleports and re-applied before the game builds your weapons. New skins show the next time you spawn. Press RightShift to hide this window.",
+    Content = "Your picks are remembered through teleports and re-applied before the game builds your weapons. Skins with a different shape are rebuilt onto your equipped skin so they hold and animate like it. Picked skins also show in your bottom-right weapon slots and play their own pull-out sound. New skins appear the next time you spawn. Press RightShift to hide this window.",
 })
 
 settingsTab:CreateButton({
@@ -917,6 +1381,7 @@ env.SN_V4_Off = function()
     conns = {}
     resetMirror()
     revertModels()
+    pcall(hudRestore)
     pcall(function()
         SN:Reset()
     end)
